@@ -821,7 +821,9 @@ function ensureAccessTokenFresh() {
       if (i >= 0) _tokenWaiters.splice(i, 1);
       reject(new Error('Could not refresh your Google session in time. Sign out and sign in again, then retry.'));
     }, 25000);
+    const alreadyRefreshing = _tokenWaiters.length > 0;
     _tokenWaiters.push(entry);
+    if (alreadyRefreshing) return; // an in-flight refresh will resolve us
     try {
       tokenClient.requestAccessToken({ prompt: '' });
     } catch (e) {
@@ -1414,37 +1416,80 @@ async function writeRankStatsToSheet() {
   });
 }
 
-function schedulePersistRankState() {
-  if (_persistRankTimer) clearTimeout(_persistRankTimer);
-  _persistRankTimer = setTimeout(() => {
-    _persistRankTimer = null;
-    persistRankStateToSheet().catch(e => console.error('persistRankStateToSheet', e));
-  }, 900);
+const _written = { Rankings: null, Elo: null, RankStats: null }; // last row counts written
+let _persistFailures = 0;
+let _persistFirstDirtyAt = 0;
+const PERSIST_MAX_WAIT_MS = 45000;
+
+async function writeRankStateCombined({ r, e, s }) {
+  dedupeRankingByKey();
+  const nowIso = new Date().toISOString();
+  const n = ranking.length;
+  const data = [];
+  if (r) data.push({ range: 'Rankings!A2:F', values: ranking.map((x, i) =>
+    [x.tmdbType || 'movie', cellToTmdbId(x.tmdbId), x.title || '', x.year || '', i + 1, nowIso]) });
+  if (e) data.push({ range: 'Elo!A2:D', values: ranking.map(x =>
+    [x.tmdbType || 'movie', cellToTmdbId(x.tmdbId), Math.round(eloForKey(rankKeyOf(x))), nowIso]) });
+  if (s) data.push({ range: 'RankStats!A2:E', values: ranking.map(x => {
+    const st = statsForKey(rankKeyOf(x));
+    return [x.tmdbType || 'movie', cellToTmdbId(x.tmdbId), st.wins || 0, st.total || 0, nowIso];
+  }) });
+  if (n && data.length) {
+    await sheetsFetch(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchUpdate`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ valueInputOption: 'RAW', data }) }, 'Save ranking state');
+  }
+  // Only clear leftover rows below the block when the list shrank (or on first flush).
+  const clears = [];
+  const need = (tab, flag, lastCol) => {
+    if (flag && (_written[tab] === null || _written[tab] > n)) clears.push(`${tab}!A${n + 2}:${lastCol}10000`);
+  };
+  need('Rankings', r, 'F'); need('Elo', e, 'D'); need('RankStats', s, 'E');
+  if (clears.length) {
+    await sheetsFetch(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchClear`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ranges: clears }) }, 'Clear sheet tails');
+  }
+  if (r) _written.Rankings = n;
+  if (e) _written.Elo = n;
+  if (s) _written.RankStats = n;
 }
 
 async function persistRankStateToSheet() {
   if (_rankPersistPromise) return _rankPersistPromise;
   if (!_rankingDirty && !_eloDirty && !_rankStatsDirty) return;
   _rankPersistPromise = (async () => {
+    // Clear flags BEFORE writing so changes made mid-write aren't lost
+    const was = { r: _rankingDirty, e: _eloDirty, s: _rankStatsDirty };
+    _rankingDirty = _eloDirty = _rankStatsDirty = false;
     try {
-      if (!accessToken) return;
-      if (_rankingDirty) {
-        await writeFullRankingToSheet();
-        _rankingDirty = false;
-      }
-      if (_eloDirty) {
-        await writeEloToSheet();
-        _eloDirty = false;
-      }
-      if (_rankStatsDirty) {
-        await writeRankStatsToSheet();
-        _rankStatsDirty = false;
-      }
+      if (accessToken) await writeRankStateCombined(was);
+    } catch (err) {
+      _rankingDirty ||= was.r; _eloDirty ||= was.e; _rankStatsDirty ||= was.s; // restore on failure
+      throw err;
     } finally {
       _rankPersistPromise = null;
+      if (_rankingDirty || _eloDirty || _rankStatsDirty) schedulePersistRankState(3000);
     }
   })();
   return _rankPersistPromise;
+}
+
+function schedulePersistRankState(delay = 12000) {
+  if (_persistRankTimer) clearTimeout(_persistRankTimer);
+  // Debounce, but never starve: flush at most PERSIST_MAX_WAIT_MS after the first unsaved change.
+  if (!_persistFirstDirtyAt) _persistFirstDirtyAt = Date.now();
+  const wait = Math.max(0, Math.min(delay, PERSIST_MAX_WAIT_MS - (Date.now() - _persistFirstDirtyAt)));
+  _persistRankTimer = setTimeout(async () => {
+    _persistRankTimer = null;
+    _persistFirstDirtyAt = 0;
+    try { await persistRankStateToSheet(); _persistFailures = 0; }
+    catch (e) {
+      _persistFailures++;
+      console.error('persistRankStateToSheet', e);
+      schedulePersistRankState(Math.min(60000, 5000 * 2 ** _persistFailures)); // keep retrying
+    }
+  }, wait);
 }
 
 async function upsertEloRow(key) {
@@ -1522,16 +1567,38 @@ async function writeFullRankingToSheet() {
   await sheetsResponseOrThrow(clr, 'Clear Rankings tail');
 }
 
+const _pendingMatchupRows = [];
+let _flushingMatchups = false;
+
+/** Queue a matchup row; flush is batched, retried, and never throws into the pick flow. */
 async function appendMatchupRow(row) {
-  await ensureAccessTokenFresh();
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent('Matchups!A:L')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`;
-  const r = await fetch(url, {
-    method:'POST',
-    headers:{ Authorization:'Bearer '+accessToken, 'Content-Type':'application/json' },
-    body: JSON.stringify({ values:[row] }),
-  });
-  await sheetsResponseOrThrow(r, 'Append matchup');
+  _pendingMatchupRows.push(row);
+  return flushMatchupRows();
 }
+
+async function flushMatchupRows() {
+  if (_flushingMatchups) return;
+  _flushingMatchups = true;
+  try {
+    while (_pendingMatchupRows.length) {
+      const batch = _pendingMatchupRows.slice();
+      await sheetsFetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent('Matchups!A:L')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values: batch }) },
+        'Append matchups');
+      _pendingMatchupRows.splice(0, batch.length);
+    }
+  } catch (e) {
+    console.error('flushMatchupRows', e);
+    setTimeout(flushMatchupRows, 10000);
+  } finally { _flushingMatchups = false; }
+}
+
+window.addEventListener('beforeunload', e => {
+  if (_pendingMatchupRows.length || _rankingDirty || _eloDirty || _rankStatsDirty) {
+    e.preventDefault(); e.returnValue = '';
+  }
+});
 
 async function appendExcludedRow({ entry, reason }) {
   await ensureAccessTokenFresh();
@@ -1701,6 +1768,7 @@ async function resetAllRankings() {
   const n = buildFreshRankingFromWatchedMovies();
   if (n === 0) throw new Error(seedCandidateErrorMessage());
 
+  _pendingMatchupRows.length = 0;
   await clearSheetValuesRange('Matchups!A2:L10000', 'Clear Matchups');
   await clearSheetValuesRange('MatchupUndo!A2:C10000', 'Clear MatchupUndo');
   await clearSheetValuesRange('RankStats!A2:E10000', 'Clear RankStats');
@@ -1986,8 +2054,10 @@ async function commitMatchup({ matchup, winner, loser }) {
 
   const wRankBefore = rankingByKey.get(wKey);
   const lRankBefore = rankingByKey.get(lKey);
+  const posBefore = capturePositions(wKey, lKey);
   const eloDelta = applyEloResult({ winnerKey: wKey, loserKey: lKey });
   const bump = applyBumpResult({ winnerKey: wKey, loserKey: lKey });
+  const posAfter = capturePositions(wKey, lKey);
   const wAfter = rankingByKey.get(wKey);
 
   _rankingDirty = true;
@@ -2008,21 +2078,43 @@ async function commitMatchup({ matchup, winner, loser }) {
 
   bumpStatsForMatchup({ aKey, bKey, wKey });
   matchupCount += 1;
-  await setRankMeta('matchupCount', matchupCount);
   _eloDirty = true;
   _rankStatsDirty = true;
   schedulePersistRankState();
 
   setLastWinnerFromMatchup({
     winner, loser, wKey, lKey, bump, eloDelta, ts,
-    wRankBefore, lRankBefore
+    wRankBefore, lRankBefore, posBefore, posAfter
   });
 
   updateRankTotalsUI();
   updateLastWinnerUI();
 }
 
-function setLastWinnerFromMatchup({ winner, loser, wKey, lKey, bump, eloDelta, ts, wRankBefore, lRankBefore }) {
+/** Current 0-based positions of two titles in the Elo-sorted and blended lists. */
+function capturePositions(wKey, lKey) {
+  const eloIdx = buildRankIndexByKey(getEloSortedRanking());
+  const blendIdx = buildRankIndexByKey(getBlendedSortedRanking());
+  const pick = k => ({ elo: eloIdx.get(k), blend: blendIdx.get(k) });
+  return { w: pick(wKey), l: pick(lKey) };
+}
+
+/** movedBy > 0 means moved up (toward #1). */
+function rankMoveFields(before, after) {
+  const out = { eloRankAfter: null, eloMovedBy: null, blendRankAfter: null, blendMovedBy: null };
+  if (!before || !after) return out;
+  if (Number.isFinite(before.elo) && Number.isFinite(after.elo)) {
+    out.eloRankAfter = after.elo + 1;
+    out.eloMovedBy = before.elo - after.elo;
+  }
+  if (Number.isFinite(before.blend) && Number.isFinite(after.blend)) {
+    out.blendRankAfter = after.blend + 1;
+    out.blendMovedBy = before.blend - after.blend;
+  }
+  return out;
+}
+
+function setLastWinnerFromMatchup({ winner, loser, wKey, lKey, bump, eloDelta, ts, wRankBefore, lRankBefore, posBefore, posAfter }) {
   const wAfter = rankingByKey.get(wKey);
   const lAfter = rankingByKey.get(lKey);
   const movedBy = bump.movedBy;
@@ -2043,6 +2135,8 @@ function setLastWinnerFromMatchup({ winner, loser, wKey, lKey, bump, eloDelta, t
     eloAfter: Math.round(eloForKey(wKey)),
     eloChange: Math.round(eloDelta.winnerEloAfter - eloDelta.winnerEloBefore),
     underdogWin,
+    ...rankMoveFields(posBefore && posBefore.w, posAfter && posAfter.w),
+    blendLabel: `${Math.round(rankBlendBumpPct)}% Bump \u00b7 ${100 - Math.round(rankBlendBumpPct)}% Elo`,
     ts
   };
   lastLoserInfo = {
@@ -2057,6 +2151,8 @@ function setLastWinnerFromMatchup({ winner, loser, wKey, lKey, bump, eloDelta, t
     winPct: ls.total ? (ls.wins / ls.total) : 0,
     eloAfter: Math.round(eloForKey(lKey)),
     eloChange: Math.round(eloDelta.loserEloAfter - eloDelta.loserEloBefore),
+    ...rankMoveFields(posBefore && posBefore.l, posAfter && posAfter.l),
+    blendLabel: `${Math.round(rankBlendBumpPct)}% Bump \u00b7 ${100 - Math.round(rankBlendBumpPct)}% Elo`,
     ts
   };
 }
@@ -2079,7 +2175,6 @@ async function appendPlacementMatchupRow({ matchup, winner }) {
     matchup.range || '',
     matchup.poolFilter || 'placement'
   ]);
-  bumpStatsForMatchup({ aKey, bKey, wKey });
 }
 
 function startPlacementForEntry(entry) {
@@ -2130,8 +2225,10 @@ async function commitPlacementMatchup({ matchup, winner, loser }) {
   const lKey = rankKeyOf(loser);
   const wRankBefore = rankingByKey.get(wKey);
   const lRankBefore = rankingByKey.get(lKey);
+  const posBefore = capturePositions(wKey, lKey);
   const eloDelta = applyEloResult({ winnerKey: wKey, loserKey: lKey });
   const bump = applyBumpResult({ winnerKey: wKey, loserKey: lKey });
+  const posAfter = capturePositions(wKey, lKey);
   _rankingDirty = true;
   [aKey, bKey, wKey, lKey].forEach(k => _placementKeysTouched.add(k));
   await appendPlacementMatchupRow({ matchup, winner });
@@ -2140,7 +2237,7 @@ async function commitPlacementMatchup({ matchup, winner, loser }) {
   const ts = new Date().toISOString();
   setLastWinnerFromMatchup({
     winner, loser, wKey, lKey, bump, eloDelta, ts,
-    wRankBefore, lRankBefore
+    wRankBefore, lRankBefore, posBefore, posAfter
   });
   updateRankTotalsUI();
   updateLastWinnerUI();
@@ -2344,6 +2441,22 @@ function updateRankTotalsUI() {
   }
 }
 
+function rankMoveLineHtml(label, movedBy, rankAfter) {
+  if (!Number.isFinite(rankAfter) || !Number.isFinite(movedBy)) return '';
+  const txt = movedBy > 0
+    ? `Moved up <span class="rk">${movedBy}</span> spot(s) to <span class="rk">#${rankAfter}</span>.`
+    : movedBy < 0
+      ? `Moved down <span class="rk">${-movedBy}</span> spot(s) to <span class="rk">#${rankAfter}</span>.`
+      : `Stayed at <span class="rk">#${rankAfter}</span>.`;
+  return `<div style="margin-top:8px"><span style="color:var(--muted)">${esc(label)}:</span> ${txt}</div>`;
+}
+
+function rankMoveLinesFor(info) {
+  if (!info) return '';
+  return rankMoveLineHtml('Elo rank', info.eloMovedBy, info.eloRankAfter) +
+    rankMoveLineHtml(`Blend rank (${info.blendLabel || ''})`, info.blendMovedBy, info.blendRankAfter);
+}
+
 function updateLastWinnerUI() {
   const el = document.getElementById('rank-last-winner');
   const panel = document.getElementById('rank-last-winner-panel');
@@ -2369,7 +2482,8 @@ function updateLastWinnerUI() {
     <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
       <div style="color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em">Loser</div>
       <div style="margin-top:6px"><span class="me">${esc(loser.title)}</span> <span style="opacity:.7">(${esc(loser.year)})</span></div>
-      ${loserMovedLine ? `<div style="margin-top:8px">${loserMovedLine}</div>` : ''}
+      ${loserMovedLine ? `<div style="margin-top:8px"><span style="color:var(--muted)">Bump rank:</span> ${loserMovedLine}</div>` : ''}
+      ${rankMoveLinesFor(loser)}
       ${Number.isFinite(loser.eloAfter) ? `<div style="margin-top:8px">Elo: <span class="rk">${loser.eloAfter}</span> ${Number.isFinite(loser.eloChange) ? `<span style="color:var(--muted)">(${loser.eloChange >= 0 ? '+' : ''}${loser.eloChange})</span>` : ''}</div>` : ''}
       <div style="margin-top:8px">Win rate: <span class="rk">${(loser.winPct * 100).toFixed(1)}%</span></div>
       <div>Matchups: <span class="rk">${loser.total}</span> • Wins: <span class="rk">${loser.wins}</span> • Losses: <span class="rk">${Math.max(0, loser.total - loser.wins)}</span></div>
@@ -2380,7 +2494,8 @@ function updateLastWinnerUI() {
     ${upsetBadge}
     <div style="color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em">Winner</div>
     <div style="margin-top:6px"><span class="me">${esc(lastWinnerInfo.title)}</span> <span style="opacity:.7">(${esc(lastWinnerInfo.year)})</span></div>
-    <div style="margin-top:8px">${movedLine}</div>
+    <div style="margin-top:8px"><span style="color:var(--muted)">Bump rank:</span> ${movedLine}</div>
+    ${rankMoveLinesFor(lastWinnerInfo)}
     ${Number.isFinite(lastWinnerInfo.eloAfter) ? `<div style="margin-top:8px">Elo: <span class="rk">${lastWinnerInfo.eloAfter}</span> ${Number.isFinite(lastWinnerInfo.eloChange) ? `<span style="color:var(--muted)">(${lastWinnerInfo.eloChange >= 0 ? '+' : ''}${lastWinnerInfo.eloChange})</span>` : ''}</div>` : ''}
     <div style="margin-top:8px">Win rate: <span class="rk">${(lastWinnerInfo.winPct * 100).toFixed(1)}%</span></div>
     <div>Matchups: <span class="rk">${lastWinnerInfo.total}</span> • Wins: <span class="rk">${lastWinnerInfo.wins}</span> • Losses: <span class="rk">${Math.max(0, lastWinnerInfo.total - lastWinnerInfo.wins)}</span></div>
@@ -2773,12 +2888,30 @@ function showFatalError(message) {
   if (countEl) countEl.textContent = '';
 }
 
+/** Central Sheets request helper: refreshes token, retries 429/5xx/network errors with backoff. */
+async function sheetsFetch(url, opts = {}, label = 'Sheets request', tries = 5) {
+  let delay = 1500;
+  for (let a = 1; ; a++) {
+    await ensureAccessTokenFresh();
+    const o = { ...opts, headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + accessToken } };
+    let r = null;
+    try { r = await fetch(url, o); } catch (e) { if (a >= tries) throw e; }
+    if (r && r.ok) return r;
+    const retryable = !r || r.status === 429 || r.status >= 500;
+    if (!retryable || a >= tries) await sheetsResponseOrThrow(r, label); // throws
+    const ra = r ? Number(r.headers.get('Retry-After')) : 0;
+    await new Promise(res => setTimeout(res, ra ? ra * 1000 : delay + Math.random() * 500));
+    delay = Math.min(delay * 2, 20000);
+  }
+}
+
 async function fetchSheet(name, rangeA1) {
   // Use an explicit A1 range to avoid any API ambiguity.
   const range = rangeA1 || `${name}!A:Z`;
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent(range)}`;
-  const r   = await fetch(url, { headers:{ Authorization:'Bearer '+accessToken } });
-  const d   = await r.json();
+  const r = await sheetsFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent(range)}`,
+    {}, `Read ${name}`);
+  const d = await r.json();
   return d.values || [];
 }
 
@@ -3277,8 +3410,11 @@ function applyFilters(fromFilterChange) {
     // Not collected: still looking / undecided (exclude explicit statuses)
     if (fc === 'no' && (col || collKey === 'dont-want' || collKey === 'cant-find')) return false;
     if (fc === 'partial-tv') {
-      const info = tvMissingSeasonInfo(i);
-      if (!info || !info.missing.length) return false;
+      if (i._type !== 'tv' || !col) return false;
+      const total = tmdbSeasonCache[i.tmdbId];
+      if (!Number.isFinite(total) || total <= 0) return false;
+      const collectedCount = new Set(parseCollectedSeasons(i.seasons)).size;
+      if (collectedCount >= total) return false;
     }
     if (fc === 'null' && col) return false; // hide collected ("Yes") rows
 
@@ -3291,8 +3427,10 @@ function applyFilters(fromFilterChange) {
     if (fl==='holly'     && i.holly.toLowerCase()!=='yes')     return false;
     if (fl==='none'      && onAny) return false;
     if (fl === 'tv-incomplete') {
-      const info = tvMissingSeasonInfo(i);
-      if (!info || !info.missing.length) return false;
+      if (i._type !== 'tv' || !col) return false;
+      const cached = tmdbSeasonCache[i.tmdbId];
+      if (!Number.isFinite(cached) || cached <= 0) return false;
+      if (new Set(parseCollectedSeasons(i.seasons)).size >= cached) return false;
     }
     if (fl==='tv-full') {
       if (i._type !== 'tv') return false;
@@ -4485,7 +4623,10 @@ function appendedToItem(type, title, year, rowNum) {
   };
 }
 
-function parseWatchedSeasons(str) { return parseSeasonList(str); }
+function parseWatchedSeasons(str) {
+  if (!str) return [];
+  return String(str).split(',').map(s=>parseInt(s.trim())).filter(n=>!isNaN(n));
+}
 
 function tvWatchPct(item, totalSeasons) {
   if (!totalSeasons) return 0;
@@ -4928,158 +5069,58 @@ function renderMonthly(year) {
 }
 
 // ── TMDb Season Check ─────────────────────────────────────────
-const tmdbSeasonCache = {};      // tmdbId -> regular season count (successful lookups only)
-const _seasonFailedIds = new Set(); // lookups that failed this session (not cached as 0)
-const _seasonInFlight = {};
-const SEASON_CACHE_TTL = 2 * 24 * 3600 * 1000;
-let _seasonPreloadPromise = null;
-let _seasonActive = 0;
-const _seasonWaiters = [];
-const _sleep = ms => new Promise(r => setTimeout(r, ms));
+const tmdbSeasonCache = {};
+let _seasonPreloadInFlight = false;
 
-/** Run at most 6 TMDb season lookups at once (avoids 429s that used to be cached as "0 seasons"). */
-function _seasonLimiter(fn) {
-  return new Promise((resolve, reject) => {
-    const run = async () => {
-      _seasonActive++;
-      try { resolve(await fn()); }
-      catch (e) { reject(e); }
-      finally {
-        _seasonActive--;
-        const next = _seasonWaiters.shift();
-        if (next) next();
-      }
-    };
-    if (_seasonActive < 6) run(); else _seasonWaiters.push(run);
-  });
-}
-
-function readSeasonCountFromStorage(id) {
+async function preloadTVSeasonCountsForCollection() {
+  if (_seasonPreloadInFlight) return;
+  const targets = allItems.filter(i =>
+    i && i._type === 'tv' &&
+    String(i.collection || '').toLowerCase() === 'yes' &&
+    i.tmdbId &&
+    tmdbSeasonCache[i.tmdbId] === undefined
+  );
+  if (!targets.length) return;
+  _seasonPreloadInFlight = true;
   try {
-    const j = JSON.parse(localStorage.getItem('mv_tv_seasons_' + id) || 'null');
-    if (j && Number.isFinite(j.n) && j.n > 0 && Date.now() - (j.at || 0) < SEASON_CACHE_TTL) return j.n;
-  } catch (e) {}
-  return null;
-}
-function writeSeasonCountToStorage(id, n) {
-  try { localStorage.setItem('mv_tv_seasons_' + id, JSON.stringify({ n, at: Date.now() })); } catch (e) {}
-}
-
-async function fetchSeasonCountFromTmdb(id) {
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      const r = await fetch(`https://api.themoviedb.org/3/tv/${id}?api_key=${TMDB_KEY}`);
-      if (r.status === 429) { await _sleep(800 * (attempt + 1)); continue; }
-      if (!r.ok) return null;
-      const data = await r.json();
-      if (!Array.isArray(data.seasons)) return null;
-      const n = data.seasons.filter(s => s.season_number > 0).length;
-      return n > 0 ? n : null;
-    } catch (e) {
-      await _sleep(500 * (attempt + 1));
-    }
+    await Promise.all(targets.map(i => checkTVSeasons(i)));
+    applyFilters(false);
+  } finally {
+    _seasonPreloadInFlight = false;
   }
-  return null;
 }
 
 async function checkTVSeasons(item) {
-  if (!item || !item.tmdbId || item._type !== 'tv') return null;
-  const id = item.tmdbId;
-  if (Number.isFinite(tmdbSeasonCache[id])) return tmdbSeasonCache[id];
-  const stored = readSeasonCountFromStorage(id);
-  if (stored) { tmdbSeasonCache[id] = stored; return stored; }
-  if (_seasonFailedIds.has(id)) return null;
-  if (!_seasonInFlight[id]) {
-    _seasonInFlight[id] = _seasonLimiter(async () => {
-      const n = await fetchSeasonCountFromTmdb(id);
-      if (n) { tmdbSeasonCache[id] = n; writeSeasonCountToStorage(id, n); }
-      else _seasonFailedIds.add(id);
-      return n;
-    }).finally(() => { delete _seasonInFlight[id]; });
+  if (!item.tmdbId || item._type !== 'tv') return null;
+  if (tmdbSeasonCache[item.tmdbId] !== undefined) return tmdbSeasonCache[item.tmdbId];
+
+  try {
+    const url  = `https://api.themoviedb.org/3/tv/${item.tmdbId}?api_key=${TMDB_KEY}`;
+    const data = await fetch(url).then(r=>r.json());
+    // Filter out specials (season 0) and count only regular seasons
+    const latestSeason = (data.seasons||[]).filter(s=>s.season_number>0).length;
+    tmdbSeasonCache[item.tmdbId] = latestSeason;
+    return latestSeason;
+  } catch(e) {
+    tmdbSeasonCache[item.tmdbId] = null;
+    return null;
   }
-  return _seasonInFlight[id];
 }
 
-/** Accepts "1, 2, 4", "S1, S2", "1-3", "Season 2" etc. */
-function parseSeasonList(str) {
-  if (str === null || str === undefined || str === '') return [];
-  const out = new Set();
-  String(str).split(/[,;]+/).forEach(raw => {
-    const tok = raw.replace(/\s+/g, '').replace(/^s(eason)?/i, '');
-    if (!tok) return;
-    const m = tok.match(/^(\d+)[-–—]s?(\d+)$/i);
-    if (m) {
-      let lo = +m[1], hi = +m[2];
-      if (lo > hi) [lo, hi] = [hi, lo];
-      if (hi - lo < 100) for (let n = lo; n <= hi; n++) out.add(n);
-      return;
-    }
-    const n = parseInt(tok, 10);
-    if (!isNaN(n)) out.add(n);
-  });
-  return [...out].filter(n => n > 0).sort((a, b) => a - b);
-}
-
-function parseCollectedSeasons(seasonsStr) { return parseSeasonList(seasonsStr); }
-
-/** A TV show counts as "in the collection" if Collection says Yes OR any seasons are listed. */
-function tvInCollection(item) {
-  if (!item || item._type !== 'tv') return false;
-  const k = collectionNormKey(item.collection);
-  if (k === 'dont-want' || k === 'cant-find') return false;
-  return k === 'yes' || parseCollectedSeasons(item.seasons).length > 0;
-}
-
-/** { total, missing:[season numbers] } or null if not collected / season count unknown. */
-function tvMissingSeasonInfo(item) {
-  if (!tvInCollection(item)) return null;
-  const total = tmdbSeasonCache[item.tmdbId];
-  if (!Number.isFinite(total) || total <= 0) return null;
-  const have = new Set(parseCollectedSeasons(item.seasons));
-  const missing = [];
-  for (let n = 1; n <= total; n++) if (!have.has(n)) missing.push(n);
-  return { total, missing };
-}
-
-async function preloadTVSeasonCountsForCollection() {
-  if (_seasonPreloadPromise) return _seasonPreloadPromise;
-  const targets = allItems.filter(i =>
-    i && i._type === 'tv' && i.tmdbId && tvInCollection(i) &&
-    !Number.isFinite(tmdbSeasonCache[i.tmdbId]) && !_seasonFailedIds.has(i.tmdbId)
-  );
-  if (!targets.length) return;
-  _seasonPreloadPromise = (async () => {
-    try { await Promise.all(targets.map(i => checkTVSeasons(i))); }
-    finally { _seasonPreloadPromise = null; }
-    applyFilters(false);
-  })();
-  return _seasonPreloadPromise;
+function parseCollectedSeasons(seasonsStr) {
+  if (!seasonsStr) return [];
+  return String(seasonsStr).split(',').map(s=>parseInt(s.trim())).filter(n=>!isNaN(n));
 }
 
 function tvCollectedTooltip(item, totalSeasons) {
   if (!item || item._type !== 'tv') return '';
   const total = parseInt(totalSeasons);
-  if (!total || total <= 0) return tvInCollection(item)
+  if (!total || total <= 0) return item.collection && item.collection.toLowerCase() === 'yes'
     ? 'In collection — click to update'
     : 'Add to collection';
-  const collected = new Set(parseCollectedSeasons(item.seasons)).size;
+  const collected = parseCollectedSeasons(item.seasons).length;
   const pct = Math.round((collected / total) * 100);
   return `${collected} out of ${total} seasons collected (${pct}%)`;
-}
-
-/** Orange lower-left badge when a collected TV show is missing seasons; removed when complete. */
-function refreshCollectionBadge(item, card) {
-  const pw = card && card.querySelector('.poster-wrap');
-  if (!pw) return;
-  const old = pw.querySelector('.season-badge');
-  const info = tvMissingSeasonInfo(item);
-  if (!info || !info.missing.length) { if (old) old.remove(); return; }
-  const badge = old || document.createElement('div');
-  badge.className = 'season-badge';
-  badge.style.cssText = 'position:absolute;bottom:6px;left:6px;background:rgba(240,140,30,.95);color:#1a0e00;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;z-index:3;backdrop-filter:blur(4px)';
-  badge.title = `Missing season${info.missing.length > 1 ? 's' : ''}: ${info.missing.join(', ')} (of ${info.total})`;
-  badge.textContent = `S${info.total - info.missing.length}/${info.total}`;
-  if (!old) pw.appendChild(badge);
 }
 
 async function updateSeasonBadge(item, card) {
@@ -5087,13 +5128,29 @@ async function updateSeasonBadge(item, card) {
   const latest = await checkTVSeasons(item);
   if (!latest) return;
 
+  // Update watch button opacity now that we know total seasons
   const btn = card.querySelector('.act-watch');
   if (btn) updateTVWatchBtn(btn, item, latest);
 
+  // Update collect button tooltip once we know season count
   const cbtn = card.querySelector('.act-collect');
   if (cbtn) cbtn.title = tvCollectedTooltip(item, latest);
 
-  refreshCollectionBadge(item, card);
+  // Collection incomplete badge
+  if (item.collection && item.collection.toLowerCase() === 'yes') {
+    const collected = parseCollectedSeasons(item.seasons);
+    if (collected.length < latest) {
+      const pw = card.querySelector('.poster-wrap');
+      if (pw && !pw.querySelector('.season-badge')) {
+        const badge = document.createElement('div');
+        badge.className = 'season-badge';
+        badge.style.cssText = 'position:absolute;bottom:6px;left:6px;background:rgba(232,126,126,.9);color:#fff;font-size:9px;font-weight:bold;padding:2px 6px;border-radius:4px;z-index:3;backdrop-filter:blur(4px)';
+        badge.title = `Collected: seasons ${collected.join(', ')} of ${latest}`;
+        badge.textContent = `S${collected.length}/${latest}`;
+        pw.appendChild(badge);
+      }
+    }
+  }
 
   // Watched incomplete badge
   const watchedSeasons = parseWatchedSeasons(item.seasonsWatched);
