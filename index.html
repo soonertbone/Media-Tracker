@@ -164,6 +164,7 @@
   .act-collect.cant-find { background:#f2c200; color:#1a1400; border-color:rgba(0,0,0,0.25); }
   .act-collect.cant-find:hover { background:#d9ae00; color:#1a1400; border-color:rgba(0,0,0,0.25); }
   .cpop { left:0; min-width:150px; }
+  .act-collect { -webkit-touch-callout:none; -webkit-user-select:none; user-select:none; touch-action:manipulation; }
   .cpop-item { display:flex; align-items:center; gap:8px; width:100%; padding:6px 6px; border-radius:5px; cursor:pointer; font-size:12px; background:none; border:none; color:var(--text); font-family:'DM Sans',sans-serif; text-align:left; }
   .cpop-item:hover { background:var(--surface); }
   .cpop-dot { width:10px; height:10px; border-radius:50%; flex-shrink:0; border:1px solid rgba(255,255,255,.3); }
@@ -4618,23 +4619,31 @@ function makeCollectStatusPopup(item, btn) {
 }
 
 function attachLongPressCollectMenu(btn, pop) {
-  const LONG_PRESS_MS = 550;
+  const LONG_PRESS_MS = 500;
   let timer = null, fired = false;
   const clear = () => { if (timer) clearTimeout(timer); timer = null; };
+  const openMenu = () => {
+    fired = true;
+    if (openPopup && openPopup !== pop) openPopup.classList.remove('vis');
+    pop.classList.add('vis');
+    openPopup = pop;
+  };
   btn.addEventListener('pointerdown', e => {
     if (e.button !== undefined && e.button !== 0) return;
     fired = false; clear();
-    timer = setTimeout(() => {
-      fired = true; clear();
-      togglePopup(pop);
-    }, LONG_PRESS_MS);
+    timer = setTimeout(() => { timer = null; openMenu(); }, LONG_PRESS_MS);
   });
-  ['pointerup','pointercancel','pointerleave','blur'].forEach(ev => btn.addEventListener(ev, clear));
-  btn.addEventListener('contextmenu', e => { e.preventDefault(); clear(); });
+  ['pointerup','pointercancel','pointerleave'].forEach(ev => btn.addEventListener(ev, clear));
+  // Touch devices / right-click fire contextmenu on long-press: use it as the trigger instead of cancelling.
+  btn.addEventListener('contextmenu', e => {
+    e.preventDefault();
+    clear();
+    if (!fired) openMenu();
+  });
   // Suppress the normal click if the long-press fired
   btn.addEventListener('click', e => {
     if (!fired) return;
-    e.preventDefault(); e.stopPropagation(); fired = false;
+    e.preventDefault(); e.stopImmediatePropagation(); fired = false;
   }, true);
 }
 
